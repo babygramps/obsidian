@@ -11,7 +11,7 @@ Follows Serverdude's standalone subdomain pattern (matching `/home/servy/apps/po
         ↕  HTTPS (Self-hosted LiveSync + E2E encryption)
   obsidian-sync.bigdogflip.com  →  cloudflared → couchdb:5984
         ↕  Self-hosted LiveSync
-  obsidian.bigdogflip.com       →  cloudflared → obsidian:3000  (Cloudflare Access)
+  obsidian.bigdogflip.com       →  cloudflared → oauth2-proxy:4180 → obsidian:3000  (Pocket ID passkey)
         ↕  Shared volume: obsidian-vault (/config/vaults <-> /vault, UID 1000:1000)
   obsidian-mcp.bigdogflip.com   →  cloudflared → mcp:8080       (Bearer token)
         ↕  Streamable HTTP MCP
@@ -46,7 +46,7 @@ Routed via the dedicated **`obsidian-serverdude`** Cloudflare Tunnel:
 
 | Public Hostname | Tunnel Target | Access Policy |
 |---|---|---|
-| `obsidian.bigdogflip.com` | `http://obsidian:3000` | **Cloudflare Access** (One-Time PIN, owner-only reusable policy) |
+| `obsidian.bigdogflip.com` | `http://oauth2-proxy:4180` | **Pocket ID (`https://id.bigdogflip.com`)** passkey OIDC (`openid` + PKCE S256, pinned to `obsidian-access` group & allowed `sub` in `./data/allowed-subs`) |
 | `obsidian-sync.bigdogflip.com` | `http://couchdb:5984` | CouchDB credentials + LiveSync E2E encryption *(no interactive browser SSO so mobile LiveSync works)* |
 | `obsidian-mcp.bigdogflip.com` | `http://mcp:8080` | `Authorization: Bearer <MCP_AUTH_TOKEN>` |
 
@@ -55,7 +55,7 @@ Routed via the dedicated **`obsidian-serverdude`** Cloudflare Tunnel:
 ## 3. First-Time Obsidian & Phone LiveSync Setup
 
 ### A. Open the shared vault in the browser app
-1. Visit `https://obsidian.bigdogflip.com` and sign in via Cloudflare Access.
+1. Visit `https://obsidian.bigdogflip.com` and sign in with your **Pocket ID passkey** (`https://id.bigdogflip.com`).
 2. On the Obsidian welcome screen, click **Open folder as vault** and choose **`/config/vaults`** (important: this is the exact directory shared with `mcp` at `/vault`).
 3. Go to **Settings → Community plugins → Turn on community plugins**, then install and enable **Self-hosted LiveSync**.
 

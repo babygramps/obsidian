@@ -18,10 +18,6 @@ services:
       - PGID=1000
       - TZ=${TZ:-America/Los_Angeles}
       - TITLE=Obsidian (Serverdude)
-      # Optional extra HTTP Basic Auth on top of Cloudflare Access.
-      # Leave commented out when Cloudflare Access gates obsidian.bigdogflip.com.
-      # - CUSTOM_USER=${OBSIDIAN_WEB_USER}
-      # - PASSWORD=${OBSIDIAN_WEB_PASSWORD}
     volumes:
       - ./data/config:/config
       - ./data/vault:/config/vaults
@@ -31,6 +27,54 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
+    labels:
+      traefik.enable: "false"
+    logging: *logging
+    networks:
+      - obsidian
+
+  oauth2-proxy:
+    image: quay.io/oauth2-proxy/oauth2-proxy:latest-alpine
+    container_name: serverdude-obsidian-auth
+    restart: unless-stopped
+    mem_limit: 128m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      - OAUTH2_PROXY_PROVIDER=oidc
+      - OAUTH2_PROXY_OIDC_ISSUER_URL=https://id.bigdogflip.com
+      - OAUTH2_PROXY_CLIENT_ID=${OIDC_CLIENT_ID:?Set OIDC_CLIENT_ID in .env}
+      - OAUTH2_PROXY_CLIENT_SECRET=${OIDC_CLIENT_SECRET:?Set OIDC_CLIENT_SECRET in .env}
+      - OAUTH2_PROXY_COOKIE_SECRET=${OAUTH2_PROXY_COOKIE_SECRET:?Set OAUTH2_PROXY_COOKIE_SECRET in .env}
+      - OAUTH2_PROXY_REDIRECT_URL=https://obsidian.bigdogflip.com/oauth2/callback
+      - OAUTH2_PROXY_HTTP_ADDRESS=0.0.0.0:4180
+      - OAUTH2_PROXY_UPSTREAMS=http://obsidian:3000
+      - OAUTH2_PROXY_SCOPE=openid
+      - OAUTH2_PROXY_CODE_CHALLENGE_METHOD=S256
+      - OAUTH2_PROXY_OIDC_EMAIL_CLAIM=sub
+      - OAUTH2_PROXY_INSECURE_OIDC_ALLOW_UNVERIFIED_EMAIL=true
+      - OAUTH2_PROXY_AUTHENTICATED_EMAILS_FILE=/etc/oauth2-proxy/allowed-subs
+      - OAUTH2_PROXY_SKIP_PROVIDER_BUTTON=true
+      - OAUTH2_PROXY_REVERSE_PROXY=true
+      - OAUTH2_PROXY_PROXY_WEBSOCKETS=true
+      - OAUTH2_PROXY_COOKIE_NAME=__Host-obsidian_oauth2
+      - OAUTH2_PROXY_COOKIE_SECURE=true
+      - OAUTH2_PROXY_COOKIE_HTTPONLY=true
+      - OAUTH2_PROXY_COOKIE_SAMESITE=lax
+      - OAUTH2_PROXY_COOKIE_EXPIRE=168h
+      - OAUTH2_PROXY_PASS_AUTHORIZATION_HEADER=false
+      - OAUTH2_PROXY_SET_XAUTHREQUEST=false
+    volumes:
+      - ./data/allowed-subs:/etc/oauth2-proxy/allowed-subs:ro
+    depends_on:
+      obsidian:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:4180/ping || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     labels:
       traefik.enable: "false"
     logging: *logging
@@ -95,7 +139,7 @@ services:
     environment:
       - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:?Set CLOUDFLARE_TUNNEL_TOKEN in .env}
     depends_on:
-      obsidian:
+      oauth2-proxy:
         condition: service_healthy
       couchdb:
         condition: service_healthy
