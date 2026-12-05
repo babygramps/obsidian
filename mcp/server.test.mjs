@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { createOAuthBroker } from './oauth.mjs';
 import { createMcpApp } from './server.mjs';
 import { createVault, extractTags, extractWikilinks, normalizeVaultRelPath, parseFrontmatter } from './vault.mjs';
 
@@ -188,7 +190,7 @@ describe('Streamable HTTP MCP server', () => {
   it('serves /healthz without auth and rejects unauthenticated /mcp', async () => {
     const health = await fetch(`${baseUrl}/healthz`);
     assert.equal(health.status, 200);
-    assert.deepEqual(await health.json(), { ok: true });
+    assert.deepEqual(await health.json(), { ok: true, oauthEnabled: false });
 
     const noAuth = await rpc({ jsonrpc: '2.0', id: 1, method: 'ping' }, '');
     assert.equal(noAuth.status, 401);
@@ -276,5 +278,210 @@ describe('Streamable HTTP MCP server', () => {
     assert.equal(badJson.status, 400);
     const badJsonBody = await badJson.json();
     assert.equal(badJsonBody.error.code, -32700);
+  });
+});
+
+describe('MCP OAuth 2.1 + DCR + Pocket ID RS256 broker', () => {
+  const ALLOWED_SUB = 'bce3fda5-1333-4ec9-8a9b-cbaa6efbf99f';
+  const POCKET_CLIENT_ID = 'pocket-mcp-client-id';
+  const POCKET_CLIENT_SECRET = 'pocket-mcp-client-secret';
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'test-kid-1', use: 'sig', alg: 'RS256' };
+
+  let vaultDir;
+  let server;
+  let baseUrl;
+  let nextMockSub = ALLOWED_SUB;
+  let lastMockNonce = null;
+
+  function makeRs256Jwt(payload) {
+    const h = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'test-kid-1' })).toString('base64url');
+    const p = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const sig = cryptoSign('RSA-SHA256', Buffer.from(`${h}.${p}`), privateKey).toString('base64url');
+    return `${h}.${p}.${sig}`;
+  }
+
+  before(async () => {
+    vaultDir = mkdtempSync(join(tmpdir(), 'obsidian-mcp-oauth-'));
+    const mockFetch = async (url, opts) => {
+      const u = String(url);
+      if (u === 'https://id.bigdogflip.com/.well-known/openid-configuration') {
+        return new Response(
+          JSON.stringify({
+            issuer: 'https://id.bigdogflip.com',
+            authorization_endpoint: 'https://id.bigdogflip.com/authorize',
+            token_endpoint: 'https://id.bigdogflip.com/api/oidc/token',
+            jwks_uri: 'https://id.bigdogflip.com/.well-known/jwks.json',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (u === 'https://id.bigdogflip.com/.well-known/jwks.json') {
+        return new Response(JSON.stringify({ keys: [jwk] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u === 'https://id.bigdogflip.com/api/oidc/token') {
+        const form = new URLSearchParams(opts.body);
+        assert.equal(form.get('client_id'), POCKET_CLIENT_ID);
+        assert.equal(form.get('client_secret'), POCKET_CLIENT_SECRET);
+        const now = Math.floor(Date.now() / 1000);
+        const idToken = makeRs256Jwt({
+          iss: 'https://id.bigdogflip.com',
+          aud: POCKET_CLIENT_ID,
+          sub: nextMockSub,
+          nonce: lastMockNonce,
+          iat: now,
+          exp: now + 300,
+        });
+        return new Response(JSON.stringify({ access_token: 'upstream-at', id_token: idToken }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${u}`);
+    };
+
+    const oauth = createOAuthBroker({
+      publicUrl: 'https://obsidian-mcp.bigdogflip.com',
+      signingSecret: TEST_TOKEN,
+      oidcIssuer: 'https://id.bigdogflip.com',
+      oidcClientId: POCKET_CLIENT_ID,
+      oidcClientSecret: POCKET_CLIENT_SECRET,
+      allowedSubs: [ALLOWED_SUB],
+      fetchImpl: mockFetch,
+    });
+
+    server = createMcpApp({ vaultDir, authToken: TEST_TOKEN, oauth });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    baseUrl = `http://127.0.0.1:${server.address().port}`;
+  });
+
+  after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(vaultDir, { recursive: true, force: true });
+  });
+
+  it('advertises OAuth metadata, rejects untrusted redirect URIs, and completes full PKCE flow', async () => {
+    // 1. 401 advertises resource_metadata
+    const unauth = await fetch(`${baseUrl}/mcp`, { method: 'POST', body: '{}' });
+    assert.equal(unauth.status, 401);
+    assert.match(unauth.headers.get('www-authenticate'), /resource_metadata="https:\/\/obsidian-mcp\.bigdogflip\.com\/\.well-known\/oauth-protected-resource"/);
+
+    // 2. Discovery endpoints
+    const prm = await (await fetch(`${baseUrl}/.well-known/oauth-protected-resource`)).json();
+    assert.equal(prm.resource, 'https://obsidian-mcp.bigdogflip.com/mcp');
+    const asMeta = await (await fetch(`${baseUrl}/.well-known/oauth-authorization-server`)).json();
+    assert.equal(asMeta.registration_endpoint, 'https://obsidian-mcp.bigdogflip.com/oauth/register');
+
+    // 3. DCR blocks evil redirect URIs
+    const badReg = await fetch(`${baseUrl}/oauth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: ['https://evil.example/cb'] }),
+    });
+    assert.equal(badReg.status, 400);
+
+    // 4. DCR allows Claude.ai & ChatGPT redirect URIs
+    const regRes = await fetch(`${baseUrl}/oauth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Claude',
+        redirect_uris: ['https://claude.ai/api/mcp/auth_callback', 'https://chatgpt.com/connector/oauth/abc123'],
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const { client_id } = await regRes.json();
+    assert.ok(client_id.startsWith('obs_'));
+
+    // 5. /oauth/authorize redirects to Pocket ID
+    const verifier = 'client-pkce-verifier-0123456789abcdefghijklmnopqrstuvwxyz';
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const authUrl = new URL(`${baseUrl}/oauth/authorize`);
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('client_id', client_id);
+    authUrl.searchParams.set('redirect_uri', 'https://claude.ai/api/mcp/auth_callback');
+    authUrl.searchParams.set('state', 'claude-state-123');
+    authUrl.searchParams.set('code_challenge', challenge);
+    authUrl.searchParams.set('code_challenge_method', 'S256');
+
+    const authRes = await fetch(authUrl, { redirect: 'manual' });
+    assert.equal(authRes.status, 302);
+    const pocketLoc = new URL(authRes.headers.get('location'));
+    assert.equal(pocketLoc.origin, 'https://id.bigdogflip.com');
+    assert.equal(pocketLoc.pathname, '/authorize');
+    const upstreamState = pocketLoc.searchParams.get('state');
+    lastMockNonce = pocketLoc.searchParams.get('nonce');
+
+    // 6. Pocket ID callback verifies RS256 ID token + allowed sub and redirects back to Claude.ai
+    nextMockSub = ALLOWED_SUB;
+    const cbRes = await fetch(`${baseUrl}/oauth/pocket-callback?code=pocket-code-xyz&state=${encodeURIComponent(upstreamState)}`, {
+      redirect: 'manual',
+    });
+    assert.equal(cbRes.status, 302);
+    const claudeLoc = new URL(cbRes.headers.get('location'));
+    assert.equal(`${claudeLoc.origin}${claudeLoc.pathname}`, 'https://claude.ai/api/mcp/auth_callback');
+    assert.equal(claudeLoc.searchParams.get('state'), 'claude-state-123');
+    const mcpCode = claudeLoc.searchParams.get('code');
+    assert.ok(mcpCode);
+
+    // 7. Token exchange verifies PKCE S256 and mints access + refresh tokens
+    const tokRes = await fetch(`${baseUrl}/oauth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: mcpCode,
+        client_id,
+        redirect_uri: 'https://claude.ai/api/mcp/auth_callback',
+        code_verifier: verifier,
+      }).toString(),
+    });
+    assert.equal(tokRes.status, 200);
+    const tokens = await tokRes.json();
+    assert.ok(tokens.access_token);
+    assert.ok(tokens.refresh_token);
+
+    // 8. Access token authenticates /mcp tools/list
+    const mcpRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokens.access_token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    });
+    assert.equal(mcpRes.status, 200);
+    const mcpJson = await mcpRes.json();
+    assert.equal(mcpJson.result.tools.length, 11);
+
+    // 9. Refresh token mints a new access token
+    const refreshRes = await fetch(`${baseUrl}/oauth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: tokens.refresh_token,
+        client_id,
+      }).toString(),
+    });
+    assert.equal(refreshRes.status, 200);
+    const refreshed = await refreshRes.json();
+    assert.ok(refreshed.access_token);
+
+    // 10. Unauthorized Pocket ID subject is rejected with access_denied
+    const authRes2 = await fetch(authUrl, { redirect: 'manual' });
+    const pocketLoc2 = new URL(authRes2.headers.get('location'));
+    lastMockNonce = pocketLoc2.searchParams.get('nonce');
+    nextMockSub = '00000000-0000-0000-0000-000000000099';
+    const cbDenied = await fetch(
+      `${baseUrl}/oauth/pocket-callback?code=pocket-code-bad&state=${encodeURIComponent(pocketLoc2.searchParams.get('state'))}`,
+      { redirect: 'manual' },
+    );
+    assert.equal(cbDenied.status, 302);
+    const deniedLoc = new URL(cbDenied.headers.get('location'));
+    assert.equal(deniedLoc.searchParams.get('error'), 'access_denied');
   });
 });

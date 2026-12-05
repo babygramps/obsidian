@@ -120,6 +120,11 @@ services:
       - DAILY_NOTES_DIR=${DAILY_NOTES_DIR:-Daily}
       - TZ=${TZ:-America/Los_Angeles}
       - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:?Set MCP_AUTH_TOKEN (32+ random chars) in .env}
+      - MCP_PUBLIC_URL=https://obsidian-mcp.bigdogflip.com
+      - OIDC_ISSUER_URL=https://id.bigdogflip.com
+      - MCP_OIDC_CLIENT_ID=${MCP_OIDC_CLIENT_ID:-}
+      - MCP_OIDC_CLIENT_SECRET=${MCP_OIDC_CLIENT_SECRET:-}
+      - ALLOWED_OIDC_SUBS=${ALLOWED_OIDC_SUBS:-}
     volumes:
       - ./data/vault:/vault
     labels:

@@ -1,8 +1,11 @@
 // Streamable HTTP MCP server for the Serverdude Obsidian vault.
+// Supports both static Bearer token auth (Antigravity, Claude Code, Codex) and
+// MCP OAuth 2.1 + Dynamic Client Registration brokered to Pocket ID (Claude.ai, ChatGPT).
 // Zero external dependencies (Node 24 built-ins only).
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
+import { createOAuthBroker } from './oauth.mjs';
 import { createVault } from './vault.mjs';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
@@ -12,6 +15,12 @@ const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'X-Robots-Tag': 'noindex, nofollow, noarchive',
+};
+
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id',
 };
 
 export const TOOL_DEFINITIONS = [
@@ -184,12 +193,16 @@ export const TOOL_DEFINITIONS = [
 
 const sha256 = (value) => createHash('sha256').update(String(value)).digest();
 
-function verifyBearerToken(authHeader, expectedToken) {
-  if (!expectedToken || typeof authHeader !== 'string') return false;
+function extractBearerToken(authHeader) {
+  if (typeof authHeader !== 'string') return null;
   const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  if (!match) return false;
+  if (!match) return null;
   const provided = match[1].trim();
-  if (!provided) return false;
+  return provided || null;
+}
+
+function verifyStaticToken(provided, expectedToken) {
+  if (!provided || !expectedToken) return false;
   return timingSafeEqual(sha256(provided), sha256(expectedToken));
 }
 
@@ -197,6 +210,7 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     ...SECURITY_HEADERS,
+    ...CORS_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'Content-Length': Buffer.byteLength(body),
@@ -205,7 +219,7 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(body);
 }
 
-async function readJsonBody(req) {
+async function readRawBody(req) {
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
@@ -217,7 +231,11 @@ async function readJsonBody(req) {
     }
     chunks.push(chunk);
   }
-  const text = Buffer.concat(chunks).toString('utf8');
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function readJsonBody(req) {
+  const text = await readRawBody(req);
   if (!text.trim()) {
     const err = new Error('Empty request body');
     err.statusCode = 400;
@@ -231,6 +249,29 @@ async function readJsonBody(req) {
     err.rpcCode = -32700;
     throw err;
   }
+}
+
+async function readTokenRequestParams(req) {
+  const text = await readRawBody(req);
+  const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+  let params = {};
+  if (contentType.includes('application/json')) {
+    params = text.trim() ? JSON.parse(text) : {};
+  } else {
+    params = Object.fromEntries(new URLSearchParams(text));
+  }
+  // Support client_secret_basic header if a client passes client_id via Basic Auth
+  const auth = String(req.headers.authorization ?? '');
+  if (!params.client_id && auth.startsWith('Basic ')) {
+    try {
+      const decoded = Buffer.from(auth.slice(6).trim(), 'base64').toString('utf8');
+      const idx = decoded.indexOf(':');
+      if (idx > 0) params.client_id = decodeURIComponent(decoded.slice(0, idx));
+    } catch {
+      // Ignore malformed Basic header
+    }
+  }
+  return params;
 }
 
 function executeTool(vault, name, args = {}) {
@@ -293,7 +334,7 @@ function handleRpcMessage(vault, message) {
         },
         serverInfo: {
           name: 'serverdude-obsidian-mcp',
-          version: '1.0.0',
+          version: '1.1.0',
         },
       },
     };
@@ -365,6 +406,7 @@ export function createMcpApp({
   authToken,
   dailyNotesDir = 'Daily',
   timeZone = 'America/Los_Angeles',
+  oauth = null,
 }) {
   if (!vaultDir) {
     throw new Error('vaultDir is required');
@@ -376,12 +418,95 @@ export function createMcpApp({
   const vault = createVault(vaultDir, { dailyNotesDir, timeZone });
   const token = authToken.trim();
 
+  const isAuthorized = (authHeader) => {
+    const provided = extractBearerToken(authHeader);
+    if (!provided) return false;
+    if (verifyStaticToken(provided, token)) return true;
+    if (oauth && oauth.verifyAccessToken(provided)) return true;
+    return false;
+  };
+
   return createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
 
-    if (url.pathname === '/healthz' && req.method === 'GET') {
-      sendJson(res, 200, { ok: true });
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, { ...SECURITY_HEADERS, ...CORS_HEADERS });
+      res.end();
       return;
+    }
+
+    if (url.pathname === '/healthz' && req.method === 'GET') {
+      sendJson(res, 200, { ok: true, oauthEnabled: Boolean(oauth) });
+      return;
+    }
+
+    // MCP OAuth 2.1 Discovery & Endpoints (when Pocket ID OAuth broker is configured)
+    if (oauth) {
+      if (
+        (url.pathname === '/.well-known/oauth-protected-resource' ||
+          url.pathname === '/.well-known/oauth-protected-resource/mcp') &&
+        req.method === 'GET'
+      ) {
+        sendJson(res, 200, oauth.getProtectedResourceMetadata());
+        return;
+      }
+
+      if (url.pathname === '/.well-known/oauth-authorization-server' && req.method === 'GET') {
+        sendJson(res, 200, oauth.getAuthorizationServerMetadata());
+        return;
+      }
+
+      if (url.pathname === '/oauth/register' && req.method === 'POST') {
+        try {
+          const body = await readJsonBody(req);
+          const result = oauth.registerClient(body);
+          sendJson(res, result.status, result.body);
+        } catch (err) {
+          sendJson(res, err.statusCode ?? 400, { error: 'invalid_client_metadata', error_description: err.message });
+        }
+        return;
+      }
+
+      if (url.pathname === '/oauth/authorize' && req.method === 'GET') {
+        try {
+          const result = await oauth.startAuthorize(url.searchParams);
+          if (result.status === 302) {
+            res.writeHead(302, { ...SECURITY_HEADERS, Location: result.location, 'Cache-Control': 'no-store' });
+            res.end();
+          } else {
+            sendJson(res, result.status, result.body);
+          }
+        } catch (err) {
+          sendJson(res, 502, { error: 'server_error', error_description: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+
+      if (url.pathname === '/oauth/pocket-callback' && req.method === 'GET') {
+        try {
+          const result = await oauth.handlePocketCallback(url.searchParams);
+          if (result.status === 302) {
+            res.writeHead(302, { ...SECURITY_HEADERS, Location: result.location, 'Cache-Control': 'no-store' });
+            res.end();
+          } else {
+            sendJson(res, result.status, result.body);
+          }
+        } catch (err) {
+          sendJson(res, 502, { error: 'server_error', error_description: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+
+      if (url.pathname === '/oauth/token' && req.method === 'POST') {
+        try {
+          const params = await readTokenRequestParams(req);
+          const result = oauth.exchangeToken(params);
+          sendJson(res, result.status, result.body);
+        } catch (err) {
+          sendJson(res, err.statusCode ?? 400, { error: 'invalid_request', error_description: err.message });
+        }
+        return;
+      }
     }
 
     if (url.pathname !== '/mcp') {
@@ -389,12 +514,15 @@ export function createMcpApp({
       return;
     }
 
-    if (!verifyBearerToken(req.headers.authorization, token)) {
+    if (!isAuthorized(req.headers.authorization)) {
+      const wwwAuth = oauth
+        ? `Bearer realm="obsidian-mcp", resource_metadata="${oauth.resourceMetadataUrl}"`
+        : 'Bearer realm="obsidian-mcp"';
       sendJson(
         res,
         401,
-        { error: 'Unauthorized: provide Authorization: Bearer <MCP_AUTH_TOKEN>' },
-        { 'WWW-Authenticate': 'Bearer realm="obsidian-mcp"' },
+        { error: 'Unauthorized' },
+        { 'WWW-Authenticate': wwwAuth },
       );
       return;
     }
@@ -402,6 +530,7 @@ export function createMcpApp({
     if (req.method === 'GET') {
       res.writeHead(405, {
         ...SECURITY_HEADERS,
+        ...CORS_HEADERS,
         Allow: 'POST, DELETE',
         'Content-Type': 'application/json; charset=utf-8',
       });
@@ -410,13 +539,13 @@ export function createMcpApp({
     }
 
     if (req.method === 'DELETE') {
-      res.writeHead(204, SECURITY_HEADERS);
+      res.writeHead(204, { ...SECURITY_HEADERS, ...CORS_HEADERS });
       res.end();
       return;
     }
 
     if (req.method !== 'POST') {
-      res.writeHead(405, { ...SECURITY_HEADERS, Allow: 'POST, DELETE' });
+      res.writeHead(405, { ...SECURITY_HEADERS, ...CORS_HEADERS, Allow: 'POST, DELETE' });
       res.end();
       return;
     }
@@ -446,7 +575,7 @@ export function createMcpApp({
       }
       const responses = payload.map((item) => handleRpcMessage(vault, item)).filter(Boolean);
       if (responses.length === 0) {
-        res.writeHead(202, SECURITY_HEADERS);
+        res.writeHead(202, { ...SECURITY_HEADERS, ...CORS_HEADERS });
         res.end();
         return;
       }
@@ -456,7 +585,7 @@ export function createMcpApp({
 
     const response = handleRpcMessage(vault, payload);
     if (response === null) {
-      res.writeHead(202, SECURITY_HEADERS);
+      res.writeHead(202, { ...SECURITY_HEADERS, ...CORS_HEADERS });
       res.end();
       return;
     }
@@ -472,8 +601,28 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const dailyNotesDir = process.env.DAILY_NOTES_DIR ?? 'Daily';
   const timeZone = process.env.TZ ?? 'America/Los_Angeles';
 
-  const server = createMcpApp({ vaultDir, authToken, dailyNotesDir, timeZone });
+  let oauth = null;
+  if (
+    process.env.MCP_PUBLIC_URL &&
+    process.env.OIDC_ISSUER_URL &&
+    process.env.MCP_OIDC_CLIENT_ID &&
+    process.env.MCP_OIDC_CLIENT_SECRET &&
+    process.env.ALLOWED_OIDC_SUBS
+  ) {
+    oauth = createOAuthBroker({
+      publicUrl: process.env.MCP_PUBLIC_URL,
+      signingSecret: authToken,
+      oidcIssuer: process.env.OIDC_ISSUER_URL,
+      oidcClientId: process.env.MCP_OIDC_CLIENT_ID,
+      oidcClientSecret: process.env.MCP_OIDC_CLIENT_SECRET,
+      allowedSubs: process.env.ALLOWED_OIDC_SUBS.split(','),
+    });
+  }
+
+  const server = createMcpApp({ vaultDir, authToken, dailyNotesDir, timeZone, oauth });
   server.listen(port, '0.0.0.0', () => {
-    console.log(`serverdude-obsidian-mcp listening on :${port} (vault: ${vaultDir})`);
+    console.log(
+      `serverdude-obsidian-mcp listening on :${port} (vault: ${vaultDir}, oauth: ${oauth ? 'enabled' : 'disabled'})`,
+    );
   });
 }
