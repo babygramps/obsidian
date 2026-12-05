@@ -1,0 +1,84 @@
+services:
+  obsidian:
+    image: lscr.io/linuxserver/obsidian:latest
+    restart: unless-stopped
+    shm_size: "1gb"
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ:-America/Los_Angeles}
+      - TITLE=Obsidian (Serverdude)
+      # Optional extra HTTP Basic Auth on top of Cloudflare Access.
+      # Leave commented out when Cloudflare Access gates obsidian.bigdogflip.com.
+      # - CUSTOM_USER=${OBSIDIAN_WEB_USER}
+      # - PASSWORD=${OBSIDIAN_WEB_PASSWORD}
+    volumes:
+      - obsidian-config:/config
+      - obsidian-vault:/config/vaults
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/ | grep -Eq '^(200|302|401)$'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks:
+      - obsidian-internal
+
+  couchdb:
+    build:
+      context: ./couchdb
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      - COUCHDB_USER=${COUCHDB_USER:?Set COUCHDB_USER in Coolify environment variables}
+      - COUCHDB_PASSWORD=${COUCHDB_PASSWORD:?Set COUCHDB_PASSWORD in Coolify environment variables}
+    volumes:
+      - couchdb-data:/opt/couchdb/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:5984/_up >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - obsidian-internal
+
+  mcp:
+    build:
+      context: ./mcp
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      - PORT=8080
+      - VAULT_DIR=/vault
+      - DAILY_NOTES_DIR=${DAILY_NOTES_DIR:-Daily}
+      - TZ=${TZ:-America/Los_Angeles}
+      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:?Set MCP_AUTH_TOKEN (32+ random chars) in Coolify environment variables}
+    volumes:
+      - obsidian-vault:/vault
+    networks:
+      - obsidian-internal
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:?Set CLOUDFLARE_TUNNEL_TOKEN in Coolify environment variables}
+    depends_on:
+      obsidian:
+        condition: service_healthy
+      couchdb:
+        condition: service_healthy
+      mcp:
+        condition: service_healthy
+    networks:
+      - obsidian-internal
+
+volumes:
+  obsidian-config:
+  obsidian-vault:
+  couchdb-data:
+
+networks:
+  obsidian-internal:
