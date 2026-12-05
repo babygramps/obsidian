@@ -50,11 +50,11 @@ services:
     volumes:
       - couchdb-data:/opt/couchdb/data
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:5984/_up >/dev/null || exit 1"]
-      interval: 30s
+      test: ["CMD-SHELL", "curl -fsS -u \"$${COUCHDB_USER}:$${COUCHDB_PASSWORD}\" http://127.0.0.1:5984/_up >/dev/null || exit 1"]
+      interval: 15s
       timeout: 5s
       retries: 5
-      start_period: 15s
+      start_period: 10s
     labels:
       traefik.enable: "false"
     logging: *logging
