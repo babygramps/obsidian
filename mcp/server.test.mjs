@@ -399,6 +399,7 @@ describe('MCP OAuth 2.1 + DCR + Pocket ID RS256 broker', () => {
         redirect_uris: [
           'https://claude.ai/api/mcp/auth_callback',
           'https://chatgpt.com/connector/oauth/abc123',
+          'https://oauth-redirect.googleusercontent.com/r/gemini-app',
           'http://127.0.0.1:63574/callback/a01bgSD6aHHR',
         ],
       }),

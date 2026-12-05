@@ -17,6 +17,10 @@ const DEFAULT_ALLOWED_REDIRECT_PREFIXES = [
   'https://chatgpt.com/connector/oauth/',
   'https://chat.openai.com/connector_platform_oauth_redirect',
   'https://chat.openai.com/connector/oauth/',
+  'https://oauth-redirect.googleusercontent.com/',
+  'https://oauth-redirect-sandbox.googleusercontent.com/',
+  'https://vertexaisearch.cloud.google.com/oauth-redirect',
+  'https://gemini.google.com/',
 ];
 
 const ACCESS_TOKEN_TTL_SEC = 3600; // 1 hour
