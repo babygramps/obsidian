@@ -41,6 +41,14 @@ function isAllowedRedirectUri(uri, allowedPrefixes) {
     return false;
   }
   if (parsed.hash) return false;
+  // RFC 8252 Section 7.3: allow ephemeral loopback callbacks for native/CLI MCP clients (e.g. Codex CLI).
+  if (
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]') &&
+    parsed.port !== ''
+  ) {
+    return true;
+  }
   return allowedPrefixes.some((prefix) => {
     if (prefix.endsWith('/')) {
       return uri.startsWith(prefix) && uri.length > prefix.length;

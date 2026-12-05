@@ -375,7 +375,7 @@ describe('MCP OAuth 2.1 + DCR + Pocket ID RS256 broker', () => {
     const asMeta = await (await fetch(`${baseUrl}/.well-known/oauth-authorization-server`)).json();
     assert.equal(asMeta.registration_endpoint, 'https://obsidian-mcp.bigdogflip.com/oauth/register');
 
-    // 3. DCR blocks evil redirect URIs
+    // 3. DCR blocks evil redirect URIs (including non-loopback http)
     const badReg = await fetch(`${baseUrl}/oauth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -383,13 +383,24 @@ describe('MCP OAuth 2.1 + DCR + Pocket ID RS256 broker', () => {
     });
     assert.equal(badReg.status, 400);
 
-    // 4. DCR allows Claude.ai & ChatGPT redirect URIs
+    const badHttpReg = await fetch(`${baseUrl}/oauth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: ['http://evil.example:63574/callback/abc'] }),
+    });
+    assert.equal(badHttpReg.status, 400);
+
+    // 4. DCR allows Claude.ai, ChatGPT, and RFC 8252 loopback (Codex CLI) redirect URIs
     const regRes = await fetch(`${baseUrl}/oauth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         client_name: 'Claude',
-        redirect_uris: ['https://claude.ai/api/mcp/auth_callback', 'https://chatgpt.com/connector/oauth/abc123'],
+        redirect_uris: [
+          'https://claude.ai/api/mcp/auth_callback',
+          'https://chatgpt.com/connector/oauth/abc123',
+          'http://127.0.0.1:63574/callback/a01bgSD6aHHR',
+        ],
       }),
     });
     assert.equal(regRes.status, 201);
