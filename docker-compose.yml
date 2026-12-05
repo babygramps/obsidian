@@ -1,8 +1,18 @@
+name: serverdude-obsidian
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   obsidian:
     image: lscr.io/linuxserver/obsidian:latest
+    container_name: serverdude-obsidian
     restart: unless-stopped
     shm_size: "1gb"
+    mem_limit: 3g
     environment:
       - PUID=1000
       - PGID=1000
@@ -13,25 +23,30 @@ services:
       # - CUSTOM_USER=${OBSIDIAN_WEB_USER}
       # - PASSWORD=${OBSIDIAN_WEB_PASSWORD}
     volumes:
-      - obsidian-config:/config
-      - obsidian-vault:/config/vaults
+      - ./data/config:/config
+      - ./data/vault:/config/vaults
     healthcheck:
       test: ["CMD-SHELL", "curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/ | grep -Eq '^(200|302|401)$'"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 30s
+    labels:
+      traefik.enable: "false"
+    logging: *logging
     networks:
-      - obsidian-internal
+      - obsidian
 
   couchdb:
     build:
       context: ./couchdb
       dockerfile: Dockerfile
+    container_name: serverdude-obsidian-couchdb
     restart: unless-stopped
+    mem_limit: 512m
     environment:
-      - COUCHDB_USER=${COUCHDB_USER:?Set COUCHDB_USER in Coolify environment variables}
-      - COUCHDB_PASSWORD=${COUCHDB_PASSWORD:?Set COUCHDB_PASSWORD in Coolify environment variables}
+      - COUCHDB_USER=${COUCHDB_USER:?Set COUCHDB_USER in .env}
+      - COUCHDB_PASSWORD=${COUCHDB_PASSWORD:?Set COUCHDB_PASSWORD in .env}
     volumes:
       - couchdb-data:/opt/couchdb/data
     healthcheck:
@@ -40,31 +55,45 @@ services:
       timeout: 5s
       retries: 5
       start_period: 15s
+    labels:
+      traefik.enable: "false"
+    logging: *logging
     networks:
-      - obsidian-internal
+      - obsidian
 
   mcp:
     build:
       context: ./mcp
       dockerfile: Dockerfile
+    container_name: serverdude-obsidian-mcp
     restart: unless-stopped
+    mem_limit: 256m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     environment:
       - PORT=8080
       - VAULT_DIR=/vault
       - DAILY_NOTES_DIR=${DAILY_NOTES_DIR:-Daily}
       - TZ=${TZ:-America/Los_Angeles}
-      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:?Set MCP_AUTH_TOKEN (32+ random chars) in Coolify environment variables}
+      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:?Set MCP_AUTH_TOKEN (32+ random chars) in .env}
     volumes:
-      - obsidian-vault:/vault
+      - ./data/vault:/vault
+    labels:
+      traefik.enable: "false"
+    logging: *logging
     networks:
-      - obsidian-internal
+      - obsidian
 
   cloudflared:
     image: cloudflare/cloudflared:latest
+    container_name: serverdude-obsidian-tunnel
     restart: unless-stopped
-    command: tunnel --no-autoupdate run
+    mem_limit: 256m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    command: [tunnel, --no-autoupdate, run]
     environment:
-      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:?Set CLOUDFLARE_TUNNEL_TOKEN in Coolify environment variables}
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:?Set CLOUDFLARE_TUNNEL_TOKEN in .env}
     depends_on:
       obsidian:
         condition: service_healthy
@@ -72,13 +101,16 @@ services:
         condition: service_healthy
       mcp:
         condition: service_healthy
+    labels:
+      traefik.enable: "false"
+    logging: *logging
     networks:
-      - obsidian-internal
+      - obsidian
 
 volumes:
-  obsidian-config:
-  obsidian-vault:
   couchdb-data:
 
 networks:
-  obsidian-internal:
+  obsidian:
+    name: app-obsidian
+    driver: bridge

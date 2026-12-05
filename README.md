@@ -1,8 +1,8 @@
 # Obsidian (Remote Web + Mobile LiveSync + MCP)
 
-Self-hosted Obsidian stack for **Serverdude** under Coolify, designed so your **Mac browser**, **phone Obsidian app**, and **AI agents (via MCP)** all stay in real-time sync on the same Markdown vault.
+Self-hosted Obsidian stack for **Serverdude**, designed so your **Mac browser**, **phone Obsidian app**, and **AI agents (via MCP)** all stay in real-time sync on the same Markdown vault.
 
-Follows Serverdude's subdomain isolation pattern (matching `pocket-id-serverdude` and `sure-serverdude`): runs on its own private `obsidian-internal` Docker network with a dedicated `obsidian-serverdude` Cloudflare Tunnel sidecar.
+Follows Serverdude's standalone subdomain pattern (matching `/home/servy/apps/pocket-id` and `/data/sure`): runs from `/home/servy/apps/obsidian` on its own isolated `app-obsidian` Docker bridge network with a dedicated `obsidian-serverdude` Cloudflare Tunnel sidecar and `traefik.enable: "false"`.
 
 ## Architecture
 
@@ -25,17 +25,18 @@ Why both **CouchDB** and **`linuxserver/obsidian`**?
 
 ---
 
-## 1. Deploy on Serverdude (Coolify)
+## 1. Deploy on Serverdude
 
-1. In Coolify, create a new **Docker Compose** resource pointing to `https://github.com/babygramps/obsidian` (`docker-compose.yml` at repo root).
-2. Add the environment variables from [`.env.example`](./.env.example):
-   - `CLOUDFLARE_TUNNEL_TOKEN` — copy from **Cloudflare Zero Trust → Networks → Tunnels → `obsidian-serverdude` → Configure**
-   - `COUCHDB_USER` (e.g. `obsidian`)
-   - `COUCHDB_PASSWORD` (`openssl rand -hex 24`)
-   - `MCP_AUTH_TOKEN` (`openssl rand -hex 32`)
-   - `TZ` (`America/Los_Angeles`)
-   - `DAILY_NOTES_DIR` (`Daily`)
-3. Deploy the stack. All four services (`obsidian`, `couchdb`, `mcp`, `cloudflared`) stay isolated on `obsidian-internal`.
+```bash
+git clone https://github.com/babygramps/obsidian.git ~/apps/obsidian
+cd ~/apps/obsidian
+mkdir -p data/config data/vault
+cp .env.example .env && chmod 600 .env
+# Fill in CLOUDFLARE_TUNNEL_TOKEN, COUCHDB_PASSWORD, MCP_AUTH_TOKEN in .env
+sudo docker compose up -d --build
+```
+
+All four services (`serverdude-obsidian`, `serverdude-obsidian-couchdb`, `serverdude-obsidian-mcp`, `serverdude-obsidian-tunnel`) stay isolated on `app-obsidian`. Your plain-text Markdown vault lives directly on disk at `~/apps/obsidian/data/vault` (owned by UID/GID `1000:1000`).
 
 ---
 
